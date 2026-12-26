@@ -17,7 +17,38 @@ permissions:
   packages: write
 
 jobs:
+  # Split by class name so the suite runs in parallel. Together the filters
+  # cover every test: all of Tests.Services by first letter, then the rest.
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - filter: "FullyQualifiedName~Tests.Services.A|FullyQualifiedName~Tests.Services.B|FullyQualifiedName~Tests.Services.C|FullyQualifiedName~Tests.Services.D"
+          - filter: "FullyQualifiedName~Tests.Services.E|FullyQualifiedName~Tests.Services.F|FullyQualifiedName~Tests.Services.G|FullyQualifiedName~Tests.Services.H|FullyQualifiedName~Tests.Services.I|FullyQualifiedName~Tests.Services.J|FullyQualifiedName~Tests.Services.K"
+          - filter: "FullyQualifiedName~Tests.Services.L|FullyQualifiedName~Tests.Services.M|FullyQualifiedName~Tests.Services.N|FullyQualifiedName~Tests.Services.O|FullyQualifiedName~Tests.Services.P|FullyQualifiedName~Tests.Services.Q"
+          - filter: "FullyQualifiedName~Tests.Services.R|FullyQualifiedName~Tests.Services.S|FullyQualifiedName~Tests.Services.T|FullyQualifiedName~Tests.Services.U|FullyQualifiedName~Tests.Services.V|FullyQualifiedName~Tests.Services.W|FullyQualifiedName~Tests.Services.X|FullyQualifiedName~Tests.Services.Y|FullyQualifiedName~Tests.Services.Z|FullyQualifiedName~Tests.Services._"
+          - filter: "FullyQualifiedName!~Tests.Services."
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # Some tests import into /data, the container's media mount.
+      - name: Create /data
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" /data
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ matrix.filter }}
+        run: dotnet test tests/Sportarr.Api.Tests/Sportarr.Api.Tests.csproj -c Release -p:SkipFrontendBuild=true --filter "$TEST_FILTER"
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,9 +60,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-
-      - name: Test
-        run: dotnet test tests/Sportarr.Api.Tests/Sportarr.Api.Tests.csproj -c Release
 
       - name: Build frontend
         run: |

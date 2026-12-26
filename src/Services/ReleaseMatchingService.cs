@@ -147,7 +147,7 @@ public class ReleaseMatchingService
         new(@"\bRace\s*(\d{1,3})\s*$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     // One file can hold two races, and its title says so ("Races 26 and 27").
     private static readonly Regex _releaseRaceNumberPattern =
-        new(@"\bRaces?\s*(\d{1,3})(?:\s*(?:and|&|\+|,)\s*(\d{1,3}))?\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        new(@"\bRaces?[\s._\-]*(\d{1,3})(?:[\s._\-]*(?:and|&|\+|,)[\s._\-]*(\d{1,3}))?\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex _releaseRoundTokenPattern =
         new(@"\b(?:round|rd)\s*\.?\s*\d{1,2}\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex _teamScheduleRoundPattern =
@@ -196,6 +196,12 @@ public class ReleaseMatchingService
         // Russian release names write "Этап 21" for round 21.
         new Regex(@"(?<![\p{L}\p{N}])Этап[\s\._\-]*(\d+)(?![\p{L}\p{N}])", RegexOptions.Compiled | RegexOptions.IgnoreCase),
         new Regex(@"(?<![0-9A-Za-z])R(\d{1,2})(?![0-9A-Za-z])", RegexOptions.Compiled | RegexOptions.IgnoreCase),
+        // "S2026. 8 - Bosch Power Tools Perth Super 440" - the season carries the
+        // round straight after it, with no Round/Rd/R keyword anywhere in the
+        // title. Without this the round-mismatch guard never fires for these and
+        // a round 8 pack validated against a round 9 event. Listed after every
+        // explicit form. Year X must stay last: callers drop the last entry.
+        new Regex(@"(?<![0-9A-Za-z])S20[12]\d[\s.\-]+(\d{1,2})(?![0-9A-Za-z])", RegexOptions.Compiled | RegexOptions.IgnoreCase), // S2026. 8
         // Year X can identify rounds outside Formula 1. Check explicit tokens first.
         new Regex(@"(?<![0-9A-Za-z])20[12]\dx(\d{1,2})(?![0-9A-Za-z])", RegexOptions.Compiled | RegexOptions.IgnoreCase), // 2026x02
     };

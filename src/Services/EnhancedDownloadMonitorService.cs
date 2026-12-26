@@ -910,7 +910,7 @@ public class EnhancedDownloadMonitorService : BackgroundService
 
             _logger.LogInformation("[Enhanced Download Monitor] ✓ Import successful: {Title}", download.Title);
 
-            if (!download.IsPack)
+            if (!download.IsPack && !download.ClientCleanupCompleted)
                 await new CompletedDownloadCleanup(_serviceProvider, _logger).RunAsync(download, downloadClientService, db);
         }
         catch (IndexerFailDownloadException ex)

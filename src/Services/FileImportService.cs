@@ -294,7 +294,14 @@ public class FileImportService : IFileImportService
         if (download.IsPack && selectedRelativePath != null)
             throw new InvalidOperationException("Choose a pack member through the pack import flow.");
         var resolvePackMember = download.IsPack && (string.IsNullOrEmpty(overridePath) || !File.Exists(overridePath));
-        if (!resolvePackMember) return await ImportDownloadCoreAsync(download, overridePath, manualImportMode, allowPreferenceOverride, allowSavedPath, selectedRelativePath);
+        if (!resolvePackMember)
+        {
+            var otherRaces = new List<(int EventId, string RelativePath)>();
+            var imported = await ImportDownloadCoreAsync(download, overridePath, manualImportMode, allowPreferenceOverride, allowSavedPath, selectedRelativePath, otherRaces);
+            if (imported != null && otherRaces.Count > 0)
+                await ImportOtherRacesAsync(download, overridePath, manualImportMode, allowSavedPath, otherRaces);
+            return imported;
+        }
         if (download.Id == 0 || !download.DownloadClientId.HasValue || string.IsNullOrWhiteSpace(download.DownloadId))
             return await HoldPackMemberAsync(download, "The directory has no persisted client job identity.");
 
@@ -350,7 +357,8 @@ public class FileImportService : IFileImportService
 
     private async Task<ImportHistory> ImportDownloadCoreAsync(
         DownloadQueueItem download, string? overridePath, PostImportMode? manualImportMode,
-        bool allowPreferenceOverride, bool allowSavedPath, string? selectedRelativePath)
+        bool allowPreferenceOverride, bool allowSavedPath, string? selectedRelativePath,
+        List<(int EventId, string RelativePath)>? otherRaces = null)
     {
         _logger.LogInformation("Starting import for download: {Title} (ID: {DownloadId})",
             download.Title, download.DownloadId);
@@ -504,6 +512,7 @@ public class FileImportService : IFileImportService
             // Find video files
             var videoFiles = FindVideoFiles(downloadPath);
             var partialSelection = selectedRelativePath != null && videoFiles.Count > 1;
+            var raceWeekend = false;
             if (partialSelection && manualImportMode == PostImportMode.Move &&
                 DownloadClientService.IsTorrentDownload(download))
                 throw new InvalidOperationException("A selected file from a torrent cannot be moved while other files remain in the download.");
@@ -601,6 +610,23 @@ public class FileImportService : IFileImportService
             else
             {
                 sourceFile = Helpers.MainFileSelector.SelectMainVideoFile(videoFiles, GetFileSizeResolvingSymlinks, download.Title)!;
+                if (sourceFile == null && otherRaces != null)
+                {
+                    var raceFiles = await MapRaceWeekendAsync(eventInfo, videoFiles);
+                    if (raceFiles.TryGetValue(eventInfo.Id, out var ownRace))
+                    {
+                        sourceFile = ownRace;
+                        partialSelection = true;
+                        raceWeekend = true;
+                        var root = Directory.Exists(downloadPath) ? downloadPath : Path.GetDirectoryName(downloadPath) ?? downloadPath;
+                        var wanted = await _db.Events.AsNoTracking()
+                            .Where(e => raceFiles.Keys.Contains(e.Id) && e.Id != eventInfo.Id && e.Monitored && !e.HasFile)
+                            .OrderBy(e => e.EventDate).Select(e => e.Id).ToListAsync();
+                        otherRaces.AddRange(wanted.Select(id => (id, Path.GetRelativePath(root, raceFiles[id]))));
+                        _logger.LogInformation("[Import] Race weekend download: {Mapped} race file(s) identified, {Others} other monitored race(s) to import: {Title}",
+                            raceFiles.Count, otherRaces.Count, download.Title);
+                    }
+                }
                 if (sourceFile == null)
                 {
                     download.Status = DownloadStatus.ImportWarning;
@@ -1021,6 +1047,10 @@ public class FileImportService : IFileImportService
             // Imported queue items are no longer polled, so normalize every
             // derived transfer field while the successful import is committed.
             MarkDownloadImported(download, history.ImportedAt);
+            // The download still holds other videos, and some may never be
+            // imported (qualifying, unmonitored races). Never remove it
+            // automatically. Saved with the import, so a restart keeps the hold.
+            if (raceWeekend) download.ClientCleanupCompleted = true;
 
             // Create EventFile record
             // IMPORTANT: Use quality/codec/source from download queue item (parsed from original release title at grab time)
@@ -1500,6 +1530,71 @@ public class FileImportService : IFileImportService
         }
 
         return files;
+    }
+
+    private async Task<IReadOnlyDictionary<int, string>> MapRaceWeekendAsync(Event evt, IReadOnlyList<string> videoFiles)
+    {
+        if (evt.LeagueId == null || string.IsNullOrWhiteSpace(evt.Season) || !int.TryParse(evt.Round, out var round))
+            return new Dictionary<int, string>();
+        var roundEvents = await _db.Events.AsNoTracking()
+            .Where(e => e.LeagueId == evt.LeagueId && e.Season == evt.Season && e.Round == evt.Round)
+            .ToListAsync();
+        return Helpers.RaceWeekendFileMapper.Map(videoFiles, roundEvents, round, GetFileSizeResolvingSymlinks);
+    }
+
+    /// <summary>
+    /// Import the remaining monitored races of a race weekend download. A
+    /// failure never undoes the race already imported. The download stays in the
+    /// client either way, so the file is still there for a manual import.
+    /// </summary>
+    private async Task ImportOtherRacesAsync(DownloadQueueItem download, string? overridePath,
+        PostImportMode? manualImportMode, bool allowSavedPath, IReadOnlyList<(int EventId, string RelativePath)> otherRaces)
+    {
+        var allImported = true;
+        foreach (var (eventId, relativePath) in otherRaces)
+        {
+            // Not saved: one client job keeps one queue row, like a manual import.
+            var race = new DownloadQueueItem
+            {
+                EventId = eventId,
+                Title = download.Title,
+                DownloadId = download.DownloadId,
+                DownloadClientId = download.DownloadClientId,
+                DownloadClient = download.DownloadClient,
+                GrabCategory = download.GrabCategory,
+                Quality = download.Quality,
+                Codec = download.Codec,
+                Source = download.Source,
+                Size = download.Size,
+                Indexer = download.Indexer,
+                IndexerId = download.IndexerId,
+                IndexerFlags = download.IndexerFlags,
+                Protocol = download.Protocol,
+                TorrentInfoHash = download.TorrentInfoHash,
+                QualityScore = download.QualityScore,
+                CustomFormatScore = download.CustomFormatScore,
+                OutputPath = download.OutputPath,
+                CompletedAt = download.CompletedAt,
+                Progress = 100,
+            };
+            try
+            {
+                var result = await ImportDownloadCoreAsync(race, overridePath, manualImportMode,
+                    allowPreferenceOverride: false, allowSavedPath, relativePath);
+                if (result != null) continue;
+                _logger.LogWarning("[Import] Race file was not imported: {File} - {Reason}", relativePath, race.ErrorMessage);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "[Import] Race file failed to import, leaving the download in the client: {File}", relativePath);
+            }
+            allImported = false;
+        }
+
+        // A failed import detaches every other row from this shared context.
+        if (download.Id != 0 && _db.Entry(download).State == EntityState.Detached)
+            _db.Entry(download).State = EntityState.Unchanged;
+        if (allImported) await ApplyPostImportCategoryAsync(download);
     }
 
     private async Task<ImportHistory> HoldPackMemberAsync(DownloadQueueItem download, string reason)
